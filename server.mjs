@@ -8,7 +8,7 @@ import { appendFileSync, readFileSync } from 'node:fs';
 const app=express();
 const payTo=process.env.PAY_TO;
 const enabled=/^0x[a-fA-F0-9]{40}$/.test(payTo||'') && !/^0x0{40}$/.test(payTo);
-const network='eip155:84532';
+const network = process.env.PAYMENT_NETWORK || 'eip155:84532';
 const catalog=[{id:'web',name:'Webpage extraction',price:'0.02',status:'ready',input:{html:'<h1>Example</h1><p>Content</p>'},description:'Extract title, headings and text from supplied HTML. No remote fetching.'},{id:'document',name:'Document extraction',price:'0.05',status:'planned'},{id:'business',name:'Business lookup',price:'0.10',status:'planned'}];
 app.disable('x-powered-by');
 app.use(express.json({limit:'128kb'}));
