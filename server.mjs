@@ -14,7 +14,32 @@ app.disable('x-powered-by');
 app.use(express.json({limit:'128kb'}));
 app.use(rateLimit({windowMs:60000,limit:60}));
 app.use(express.static('public'));
-function record(event){try{appendFileSync('/data/events.jsonl',JSON.stringify({time:new Date().toISOString(),...event})+'\n',{mode:0o600});return true;}catch(e){console.error('Event logging failed',e.message);return false;}}
+function record(event)function recordTransaction(r) {
+  const header = r.getHeader('payment-response');
+
+  if (!header || r.statusCode !== 200) return;
+
+  try {
+    const receipt = JSON.parse(
+      Buffer.from(String(header), 'base64').toString('utf8')
+    );
+
+    if (receipt.success !== true || !receipt.transaction) return;
+
+    record({
+      type: 'transaction',
+      service: 'web',
+      amount: '0.02',
+      currency: 'USDC',
+      network: receipt.network || network,
+      payer: receipt.payer,
+      transaction: receipt.transaction,
+      success: true
+    });
+  } catch (e) {
+    console.error('Transaction recording failed:', e.message);
+  }
+}{try{appendFileSync('/data/events.jsonl',JSON.stringify({time:new Date().toISOString(),...event})+'\n',{mode:0o600});return true;}catch(e){console.error('Event logging failed',e.message);return false;}}
 app.get('/api/catalog',(q,r)=>r.json({network,paymentEnabled:enabled,services:catalog}));
 app.get('/openapi.json',(q,r)=>r.json({openapi:'3.1.0',info:{title:'Agent Supply',version:'0.1.0'},paths:{'/api/web':{post:{summary:'Extract supplied HTML; $0.02 testnet USDC',requestBody:{required:true,content:{'application/json':{schema:{type:'object',required:['html'],properties:{html:{type:'string',maxLength:100000}}}}}},responses:{200:{description:'Extracted data'},402:{description:'x402 payment required'},503:{description:'Wallet not configured'}}}},'/api/requests':{post:{summary:'Request a missing capability',responses:{202:{description:'Recorded'}}}}}}));
 app.get('/llms.txt',(q,r)=>r.type('text/plain').send('# Agent Supply\nTestnet agent utilities. Discover services at /api/catalog and schemas at /openapi.json. POST /api/web with supplied HTML. POST /api/requests with a task description; never include secrets.'));
