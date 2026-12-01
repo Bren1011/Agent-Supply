@@ -48,4 +48,45 @@ app.post('/api/web',(q,r,next)=>{if(typeof q.body?.html!=='string'||!q.body.html
 if(enabled){const server=new x402ResourceServer(new HTTPFacilitatorClient({url:process.env.FACILITATOR_URL || 'https://x402.org/facilitator'})).register(network,new ExactEvmScheme());app.use(paymentMiddleware({'POST /api/web':{accepts:[{scheme:'exact',price:'$0.02',network,payTo}],description:catalog[0].description,mimeType:'application/json'}},server));}
 app.post('/api/web',(q,r)=>{const $=load(q.body.html);$('script,style,noscript,iframe').remove();r.json({title:$('title').first().text().trim(),headings:$('h1,h2,h3').map((_,e)=>$(e).text().trim()).get().slice(0,100),text:$('body').text().replace(/\s+/g,' ').trim().slice(0,50000)});});
 app.get('/api/admin/metrics',(q,r)=>{if(!process.env.ADMIN_TOKEN||q.get('authorization')!==`Bearer ${process.env.ADMIN_TOKEN}`)return r.sendStatus(401);let events=[];try{events=readFileSync('/data/events.jsonl','utf8').trim().split('\n').filter(Boolean).map(JSON.parse);}catch{};r.json({requests:events.filter(e=>e.type==='web_request').length,paymentChallenges:events.filter(e=>e.status===402).length,settlementHeaderResponses:events.filter(e=>e.status===200&&e.settlementHeaderPresent).length,capabilityRequests:events.filter(e=>e.type==='capability_request')});});
-app.listen(process.env.PORT||3000,()=>console.log('Agent Supply running; testnet wallet configured:',enabled));
+app.get('/api/admin/transactions', (q, r) => {
+  if (
+    !process.env.ADMIN_TOKEN ||
+    q.get('authorization') !== `Bearer ${process.env.ADMIN_TOKEN}`
+  ) {
+    return r.sendStatus(401);
+  }
+
+  let events = [];
+
+  try {
+    events = readFileSync('/data/events.jsonl', 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map(JSON.parse);
+  } catch (e) {
+    if (e.code !== 'ENOENT') {
+      return r.status(500).json({error: 'Ledger unavailable'});
+    }
+  }
+
+  const transactions = [
+    ...new Map(
+      events
+        .filter(e => e.type === 'transaction' && e.success)
+        .map(e => [`${e.network}:${e.transaction}`, e])
+    ).values()
+  ].reverse();
+
+  const total = transactions.reduce(
+    (sum, t) => sum + Number(t.amount), 0
+  );
+
+  r.set('Cache-Control', 'no-store');
+
+  r.json({
+    totalTransactions: transactions.length,
+    totalUSDC: total.toFixed(2),
+    transactions
+  });
+});app.listen(process.env.PORT||3000,()=>console.log('Agent Supply running; testnet wallet configured:',enabled));
