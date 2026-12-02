@@ -1,4 +1,6 @@
 import express from 'express';
+import { timingSafeEqual } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { paymentMiddleware, x402ResourceServer } from '@x402/express';
 import { HTTPFacilitatorClient } from '@x402/core/server';
 import { ExactEvmScheme } from '@x402/evm/exact/server';
@@ -475,6 +477,49 @@ app.get(
     }
   }
 );
+
+// Private read-only browser dashboard (HTTPS required at the ingress).
+function requireDashboard(q, r, next) {
+  r.set({
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+  });
+  const token = process.env.ADMIN_TOKEN;
+  const actual = Buffer.from(q.get('authorization') || '');
+  const expected = Buffer.from('Basic ' + Buffer.from('admin:' + (token || '')).toString('base64'));
+  if (!token || actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+    r.set('WWW-Authenticate', 'Basic realm="Agent Supply", charset="UTF-8"');
+    return r.sendStatus(401);
+  }
+  next();
+}
+
+app.get(['/admin', '/admin/'], requireDashboard, (q, r) => {
+  r.sendFile(fileURLToPath(new URL('./admin/index.html', import.meta.url)));
+});
+app.get('/admin/dashboard.js', requireDashboard, (q, r) => {
+  r.sendFile(fileURLToPath(new URL('./admin/dashboard.js', import.meta.url)));
+});
+app.get('/admin/data/metrics', requireDashboard, (q, r) => {
+  try {
+    const events = readEvents();
+    r.json({
+      requests: events.filter(e => e.type === 'web_request').length,
+      paymentChallenges: events.filter(e => e.status === 402).length,
+      settlementHeaderResponses: events.filter(e => e.status === 200 && e.settlementHeaderPresent).length,
+      capabilityRequests: events.filter(e => e.type === 'capability_request')
+    });
+  } catch (e) { r.status(500).json({ error: 'Metrics unavailable' }); }
+});
+app.get('/admin/data/transactions', requireDashboard, (q, r) => {
+  try {
+    const transactions = getTransactions(readEvents());
+    r.json({ totalTransactions: transactions.length, ...summarizeTransactions(transactions), transactions });
+  } catch (e) { r.status(500).json({ error: 'Ledger unavailable' }); }
+});
 
 // Start server
 
