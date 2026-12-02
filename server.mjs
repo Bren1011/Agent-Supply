@@ -1,27 +1,45 @@
-
 import express from 'express';
 import { paymentMiddleware, x402ResourceServer } from '@x402/express';
 import { HTTPFacilitatorClient } from '@x402/core/server';
 import { ExactEvmScheme } from '@x402/evm/exact/server';
+import { createFacilitatorConfig } from '@coinbase/x402';
 import { load } from 'cheerio';
 import { rateLimit } from 'express-rate-limit';
 import { appendFileSync, readFileSync } from 'node:fs';
 
 const app = express();
+
+const network =
+  process.env.PAYMENT_NETWORK || 'eip155:84532';
+
+const MAINNET = 'eip155:8453';
+const TESTNET = 'eip155:84532';
+const isMainnet = network === MAINNET;
+const paymentMode = isMainnet ? 'live' : 'test';
+
 const payTo = process.env.PAY_TO;
-const enabled =
+const EVENTS_FILE = '/data/events.jsonl';
+const WEB_PRICE = '0.02';
+
+const validWallet =
   /^0x[a-fA-F0-9]{40}$/.test(payTo || '') &&
   !/^0x0{40}$/.test(payTo);
 
-const network = process.env.PAYMENT_NETWORK || 'eip155:84532';
-const EVENTS_FILE = '/data/events.jsonl';
-const WEB_PRICE = '0.02';
+const hasCredentials =
+  !!process.env.CDP_API_KEY_ID &&
+  !!process.env.CDP_API_KEY_SECRET;
+
+const enabled =
+  validWallet &&
+  (network === TESTNET ||
+    (isMainnet && hasCredentials));
 
 const catalog = [
   {
     id: 'web',
     name: 'Webpage extraction',
     price: WEB_PRICE,
+    currency: 'USDC',
     status: 'ready',
     input: {
       html: '<h1>Example</h1><p>Content</p>'
@@ -45,10 +63,14 @@ const catalog = [
 
 app.disable('x-powered-by');
 app.use(express.json({ limit: '128kb' }));
-app.use(rateLimit({ windowMs: 60000, limit: 60 }));
+app.use(rateLimit({
+  windowMs: 60000,
+  limit: 60
+}));
 app.use(express.static('public'));
 
 // Persistent event storage
+
 function record(event) {
   try {
     appendFileSync(
@@ -66,7 +88,6 @@ function record(event) {
   }
 }
 
-// Read stored events
 function readEvents() {
   try {
     return readFileSync(EVENTS_FILE, 'utf8')
@@ -80,7 +101,8 @@ function readEvents() {
   }
 }
 
-// Record successful payment receipts
+// Transaction recording
+
 function recordTransaction(r) {
   const header = r.getHeader('payment-response');
 
@@ -88,10 +110,15 @@ function recordTransaction(r) {
 
   try {
     const receipt = JSON.parse(
-      Buffer.from(String(header), 'base64').toString('utf8')
+      Buffer.from(String(header), 'base64')
+        .toString('utf8')
     );
 
-    if (receipt.success !== true || !receipt.transaction) {
+    if (
+      receipt.success !== true ||
+      !receipt.transaction ||
+      receipt.network !== network
+    ) {
       return;
     }
 
@@ -100,21 +127,71 @@ function recordTransaction(r) {
       service: 'web',
       amount: WEB_PRICE,
       currency: 'USDC',
-      network: receipt.network || network,
+      network: receipt.network,
+      mode: paymentMode,
       payer: receipt.payer,
       transaction: receipt.transaction,
       success: true
     });
   } catch (e) {
-    console.error('Transaction recording failed:', e.message);
+    console.error(
+      'Transaction recording failed:',
+      e.message
+    );
   }
 }
 
+// Transaction aggregation
+
+function getTransactions(events) {
+  return [
+    ...new Map(
+      events
+        .filter(e =>
+          e.type === 'transaction' && e.success
+        )
+        .map(e => [
+          `${e.network}:${e.transaction}`,
+          e
+        ])
+    ).values()
+  ].reverse();
+}
+
+function summarizeTransactions(transactions) {
+  const live = transactions.filter(
+    t => t.network === MAINNET
+  );
+
+  const test = transactions.filter(
+    t => t.network === TESTNET
+  );
+
+  function total(items) {
+    return (
+      items.reduce(
+        (sum, t) =>
+          sum + Math.round(Number(t.amount) * 100),
+        0
+      ) / 100
+    ).toFixed(2);
+  }
+
+  return {
+    liveTransactions: live.length,
+    liveUSDC: total(live),
+    testTransactions: test.length,
+    testUSDC: total(test)
+  };
+}
+
 // Admin authentication
+
 function requireAdmin(q, r, next) {
   if (
     !process.env.ADMIN_TOKEN ||
-    q.get('authorization') !== `Bearer ${process.env.ADMIN_TOKEN}`
+    q.get('authorization') !==
+      `Bearer ${process.env.ADMIN_TOKEN}`
   ) {
     return r.sendStatus(401);
   }
@@ -124,26 +201,41 @@ function requireAdmin(q, r, next) {
 }
 
 // Public service catalog
+
 app.get('/api/catalog', (q, r) => {
   r.json({
     network,
+    paymentMode,
     paymentEnabled: enabled,
     services: catalog
   });
 });
 
+// Health endpoint
+
+app.get('/health', (q, r) => {
+  r.json({
+    status: 'online',
+    network,
+    paymentMode,
+    paymentEnabled: enabled
+  });
+});
+
 // API discovery
+
 app.get('/openapi.json', (q, r) => {
   r.json({
     openapi: '3.1.0',
     info: {
       title: 'Agent Supply',
-      version: '0.1.0'
+      version: '0.2.0'
     },
     paths: {
       '/api/web': {
         post: {
-          summary: 'Extract supplied HTML; $0.02 testnet USDC',
+          summary:
+            `Extract supplied HTML; ${WEB_PRICE} USDC (${paymentMode})`,
           requestBody: {
             required: true,
             content: {
@@ -163,8 +255,12 @@ app.get('/openapi.json', (q, r) => {
           },
           responses: {
             200: { description: 'Extracted data' },
-            402: { description: 'x402 payment required' },
-            503: { description: 'Wallet not configured' }
+            402: {
+              description: 'x402 payment required'
+            },
+            503: {
+              description: 'Payments unavailable'
+            }
           }
         }
       },
@@ -181,17 +277,22 @@ app.get('/openapi.json', (q, r) => {
 });
 
 // Agent-readable discovery
+
 app.get('/llms.txt', (q, r) => {
   r.type('text/plain').send(
     '# Agent Supply\n' +
-    'Testnet agent utilities. ' +
-    'Discover services at /api/catalog and schemas at /openapi.json. ' +
-    'POST /api/web with supplied HTML. ' +
-    'POST /api/requests with a task description; never include secrets.'
+    `Agent utilities. Payment mode: ${paymentMode}.\n` +
+    `Network: ${network}.\n` +
+    'Discover services at /api/catalog.\n' +
+    'API schemas at /openapi.json.\n' +
+    'POST /api/web with supplied HTML.\n' +
+    'POST /api/requests to request a missing capability.\n' +
+    'Never include secrets.'
   );
 });
 
 // Missing capability requests
+
 app.post('/api/requests', (q, r) => {
   const task = q.body?.task;
 
@@ -205,7 +306,10 @@ app.post('/api/requests', (q, r) => {
     });
   }
 
-  if (!record({ type: 'capability_request', task })) {
+  if (!record({
+    type: 'capability_request',
+    task
+  })) {
     return r.sendStatus(503);
   }
 
@@ -215,7 +319,8 @@ app.post('/api/requests', (q, r) => {
   });
 });
 
-// Validate and track web requests
+// Validate and track requests
+
 app.post('/api/web', (q, r, next) => {
   if (
     typeof q.body?.html !== 'string' ||
@@ -229,13 +334,16 @@ app.post('/api/web', (q, r, next) => {
 
   if (!enabled) {
     return r.status(503).json({
-      error: 'Testnet payment wallet not configured'
+      error: 'Payment configuration unavailable'
     });
   }
 
   r.on('finish', () => {
     record({
       type: 'web_request',
+      service: 'web',
+      network,
+      mode: paymentMode,
       status: r.statusCode,
       settlementHeaderPresent:
         !!r.getHeader('payment-response')
@@ -248,13 +356,23 @@ app.post('/api/web', (q, r, next) => {
 });
 
 // x402 payment infrastructure
+
 if (enabled) {
+  const facilitator = new HTTPFacilitatorClient(
+    isMainnet
+      ? createFacilitatorConfig(
+          process.env.CDP_API_KEY_ID,
+          process.env.CDP_API_KEY_SECRET
+        )
+      : {
+          url:
+            process.env.FACILITATOR_URL ||
+            'https://x402.org/facilitator'
+        }
+  );
+
   const server = new x402ResourceServer(
-    new HTTPFacilitatorClient({
-      url:
-        process.env.FACILITATOR_URL ||
-        'https://x402.org/facilitator'
-    })
+    facilitator
   ).register(network, new ExactEvmScheme());
 
   app.use(
@@ -279,6 +397,7 @@ if (enabled) {
 }
 
 // Paid webpage extraction
+
 app.post('/api/web', (q, r) => {
   const $ = load(q.body.html);
 
@@ -299,11 +418,15 @@ app.post('/api/web', (q, r) => {
 });
 
 // Protected aggregate metrics
+
 app.get('/api/admin/metrics', requireAdmin, (q, r) => {
   try {
     const events = readEvents();
+    const transactions = getTransactions(events);
 
     r.json({
+      network,
+      paymentMode,
       requests: events.filter(
         e => e.type === 'web_request'
       ).length,
@@ -311,51 +434,53 @@ app.get('/api/admin/metrics', requireAdmin, (q, r) => {
         e => e.status === 402
       ).length,
       settlementHeaderResponses: events.filter(
-        e => e.status === 200 && e.settlementHeaderPresent
+        e =>
+          e.status === 200 &&
+          e.settlementHeaderPresent
       ).length,
+      ...summarizeTransactions(transactions),
       capabilityRequests: events.filter(
         e => e.type === 'capability_request'
       )
     });
   } catch (e) {
     console.error('Metrics unavailable:', e.message);
-    r.status(500).json({ error: 'Metrics unavailable' });
+    r.status(500).json({
+      error: 'Metrics unavailable'
+    });
   }
 });
 
 // Protected transaction ledger
-app.get('/api/admin/transactions', requireAdmin, (q, r) => {
-  try {
-    const events = readEvents();
 
-    const transactions = [
-      ...new Map(
-        events
-          .filter(e => e.type === 'transaction' && e.success)
-          .map(e => [`${e.network}:${e.transaction}`, e])
-      ).values()
-    ].reverse();
+app.get(
+  '/api/admin/transactions',
+  requireAdmin,
+  (q, r) => {
+    try {
+      const transactions = getTransactions(
+        readEvents()
+      );
 
-    const total = transactions.reduce(
-      (sum, t) => sum + Number(t.amount),
-      0
-    );
-
-    r.json({
-      totalTransactions: transactions.length,
-      totalUSDC: total.toFixed(2),
-      transactions
-    });
-  } catch (e) {
-    console.error('Ledger unavailable:', e.message);
-    r.status(500).json({ error: 'Ledger unavailable' });
+      r.json({
+        totalTransactions: transactions.length,
+        ...summarizeTransactions(transactions),
+        transactions
+      });
+    } catch (e) {
+      console.error('Ledger unavailable:', e.message);
+      r.status(500).json({
+        error: 'Ledger unavailable'
+      });
+    }
   }
-});
+);
 
 // Start server
+
 app.listen(process.env.PORT || 3000, () => {
-  console.log(
-    'Agent Supply running; testnet wallet configured:',
-    enabled
-  );
+  console.log('Agent Supply running');
+  console.log('Network:', network);
+  console.log('Payment mode:', paymentMode);
+  console.log('Payments configured:', enabled);
 });
