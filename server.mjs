@@ -360,18 +360,18 @@ app.post('/api/web', (q, r, next) => {
 // x402 payment infrastructure
 
 if (enabled) {
-  const facilitator = new HTTPFacilitatorClient(
-    isMainnet
-      ? createFacilitatorConfig(
-          process.env.CDP_API_KEY_ID,
-          process.env.CDP_API_KEY_SECRET
-        )
-      : {
-          url:
-            process.env.FACILITATOR_URL ||
-            'https://x402.org/facilitator'
-        }
-  );
+      const facilitator = new HTTPFacilitatorClient(
+      process.env.CDP_API_KEY_ID && process.env.CDP_API_KEY_SECRET
+        ? createFacilitatorConfig(
+            process.env.CDP_API_KEY_ID,
+            process.env.CDP_API_KEY_SECRET
+          )
+        : {
+            url:
+              process.env.FACILITATOR_URL ||
+              'https://x402.org/facilitator'
+          }
+    ); 
 
   const server = new x402ResourceServer(
     facilitator
