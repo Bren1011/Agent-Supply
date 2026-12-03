@@ -190,18 +190,22 @@ function summarizeTransactions(transactions) {
 // Admin authentication
 
 function requireAdmin(q, r, next) {
+  r.set('Cache-Control', 'no-store');
+
+  const token = process.env.ADMIN_TOKEN;
+  const actual = Buffer.from(q.get('authorization') || '');
+  const expected = Buffer.from(`Bearer ${token || ''}`);
+
   if (
-    !process.env.ADMIN_TOKEN ||
-    q.get('authorization') !==
-      `Bearer ${process.env.ADMIN_TOKEN}`
+    !token ||
+    actual.length !== expected.length ||
+    !timingSafeEqual(actual, expected)
   ) {
     return r.sendStatus(401);
   }
 
-  r.set('Cache-Control', 'no-store');
   next();
 }
-
 // Public service catalog
 
 app.get('/api/catalog', (q, r) => {
