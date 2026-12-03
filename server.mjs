@@ -64,6 +64,19 @@ const catalog = [
 ];
 
 app.disable('x-powered-by');
+
+// TEMPORARY: Railway proxy diagnostics
+app.use((req, res, next) => {
+  if (req.path === '/health') {
+    console.log('[PROXY_DIAGNOSTIC]', JSON.stringify({
+      socketIP: req.socket.remoteAddress,
+      expressIP: req.ip,
+      forwardedFor: req.get('x-forwarded-for') || null,
+      realIP: req.get('x-real-ip') || null
+    }));
+  }
+  next();
+});
 app.use(express.json({ limit: '128kb' }));
 app.use(rateLimit({
   windowMs: 60000,
